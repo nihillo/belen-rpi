@@ -63,3 +63,14 @@ button:disabled {
   color: #888;
   cursor: not-allowed;
 }
+
+.shutdown-btn {
+  background: #b3261e;
+}
+
+.action-status {
+  min-height: 1.25rem;
+  margin-top: 0.75rem;
+  color: #ffb4ab;
+  font-size: 0.9rem;
+}

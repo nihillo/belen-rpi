@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -51,11 +52,10 @@ public:
     }
 
     void set_state(State new_state) {
-        State expected = current_state_.load();
-        if (expected == new_state) return;
-
         {
             std::lock_guard<std::mutex> lock(state_mtx_);
+            if (new_state == State::ON && shutdown_requested_.load()) return;
+            if (current_state_.load() == new_state) return;
             current_state_.store(new_state);
         }
 
@@ -65,8 +65,29 @@ public:
     }
 
     void toggle_state() {
+        if (shutdown_requested_.load()) return;
         State next = (current_state_.load() == State::OFF) ? State::ON : State::OFF;
         set_state(next);
+    }
+
+    bool prepare_shutdown() {
+        bool expected = false;
+        if (!shutdown_requested_.compare_exchange_strong(expected, true)) return false;
+
+        set_state(State::OFF);
+        std::unique_lock<std::mutex> lock(state_mtx_);
+        cv_.wait(lock, [this] { return !routine_active_; });
+        return true;
+    }
+
+    bool execute_poweroff() {
+        const int result = std::system("systemctl poweroff");
+        if (result == 0) return true;
+
+        std::cerr << "[APAGADO] No se pudo ejecutar systemctl poweroff (código "
+                  << result << ")" << std::endl;
+        shutdown_requested_.store(false);
+        return false;
     }
 
     void join_session(std::shared_ptr<Session> session);
@@ -83,6 +104,7 @@ private:
             });
 
             if (stoken.stop_requested() || !running_) break;
+            routine_active_ = true;
             lock.unlock();
 
             std::cout << "[RUTINA] ▶️ Iniciada (luces del Belén)" << std::endl;
@@ -91,6 +113,11 @@ private:
             if (!lights.start()) {
                 std::cerr << "[RUTINA] No se pudo inicializar el hardware GPIO; volviendo a OFF" << std::endl;
                 set_state(State::OFF);
+                {
+                    std::lock_guard<std::mutex> finished_lock(state_mtx_);
+                    routine_active_ = false;
+                }
+                cv_.notify_all();
                 continue;
             }
 
@@ -111,13 +138,20 @@ private:
             // Limpieza segura al salir de ON (apaga pines PWM y pin fijo)
             lights.stop();
             std::cout << "[RUTINA] ⏹️ Detenida limpiamente" << std::endl;
+            {
+                std::lock_guard<std::mutex> finished_lock(state_mtx_);
+                routine_active_ = false;
+            }
+            cv_.notify_all();
         }
     }
 
     std::atomic<State> current_state_;
     std::atomic<bool> running_;
+    std::atomic<bool> shutdown_requested_{false};
     std::mutex state_mtx_;
     std::condition_variable cv_;
+    bool routine_active_ = false;
     std::jthread worker_thread_;
 
     std::mutex sessions_mtx_;
@@ -148,6 +182,9 @@ public:
     }
 
 private:
+    static constexpr unsigned int SHUTDOWN_PRESS_TARGET = 5;
+    static constexpr auto SHUTDOWN_PRESS_TIMEOUT = std::chrono::seconds(1);
+
     void on_accept(beast::error_code ec) {
         if (ec) return;
 
@@ -179,18 +216,47 @@ private:
         std::string payload = beast::buffers_to_string(buffer_.data());
         buffer_.consume(buffer_.size());
 
-        // Parseo ligero de comandos JSON
-        if (payload.find("\"TOGGLE\"") != std::string::npos) {
-            controller_.toggle_state();
-        } else if (payload.find("\"SET_STATE\"") != std::string::npos) {
-            if (payload.find("\"ON\"") != std::string::npos) {
-                controller_.set_state(State::ON);
-            } else if (payload.find("\"OFF\"") != std::string::npos) {
-                controller_.set_state(State::OFF);
+        if (payload.find("\"SHUTDOWN_PRESS\"") != std::string::npos) {
+            handle_shutdown_press();
+        } else {
+            shutdown_press_count_ = 0;
+            if (payload.find("\"TOGGLE\"") != std::string::npos) {
+                controller_.toggle_state();
+            } else if (payload.find("\"SET_STATE\"") != std::string::npos) {
+                if (payload.find("\"ON\"") != std::string::npos) {
+                    controller_.set_state(State::ON);
+                } else if (payload.find("\"OFF\"") != std::string::npos) {
+                    controller_.set_state(State::OFF);
+                }
             }
         }
 
         do_read();
+    }
+
+    void handle_shutdown_press() {
+        const auto now = std::chrono::steady_clock::now();
+        if (shutdown_press_count_ == 0 ||
+            now - last_shutdown_press_ >= SHUTDOWN_PRESS_TIMEOUT) {
+            shutdown_press_count_ = 1;
+        } else {
+            ++shutdown_press_count_;
+        }
+        last_shutdown_press_ = now;
+
+        if (shutdown_press_count_ < SHUTDOWN_PRESS_TARGET) {
+            send(std::string(R"({"type":"SHUTDOWN_PROGRESS","count":)") +
+                 std::to_string(shutdown_press_count_) + "}");
+            return;
+        }
+
+        shutdown_press_count_ = 0;
+        if (controller_.prepare_shutdown()) {
+            shutdown_after_write_ = true;
+            send(R"({"type":"SHUTDOWN_ACCEPTED"})");
+        } else {
+            send(R"({"type":"SHUTDOWN_ERROR"})");
+        }
     }
 
     void do_write() {
@@ -203,11 +269,20 @@ private:
         boost::ignore_unused(bytes_transferred);
         if (ec) {
             controller_.leave_session(shared_from_this());
+            if (shutdown_after_write_) {
+                shutdown_after_write_ = false;
+                controller_.execute_poweroff();
+            }
             return;
         }
         write_queue_.erase(write_queue_.begin());
         if (!write_queue_.empty()) {
             do_write();
+        } else if (shutdown_after_write_) {
+            shutdown_after_write_ = false;
+            if (!controller_.execute_poweroff()) {
+                send(R"({"type":"SHUTDOWN_ERROR"})");
+            }
         }
     }
 
@@ -215,6 +290,9 @@ private:
     beast::flat_buffer buffer_;
     StateController& controller_;
     std::vector<std::string> write_queue_;
+    bool shutdown_after_write_ = false;
+    unsigned int shutdown_press_count_ = 0;
+    std::chrono::steady_clock::time_point last_shutdown_press_{};
 };
 
 void StateController::join_session(std::shared_ptr<Session> session) {

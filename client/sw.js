@@ -1,4 +1,4 @@
-const CACHE_NAME = 'control-belen-v1';
+const CACHE_NAME = 'control-belen-v2';
 
 // Lista de archivos que componen la interfaz base (App Shell)
 const STATIC_ASSETS = [
