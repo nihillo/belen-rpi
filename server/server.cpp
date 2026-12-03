@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 #include <stop_token>
+#include <sys/wait.h>
 #include <unordered_set>
 
 #include "belen_lights.hpp"
@@ -81,11 +82,19 @@ public:
     }
 
     bool execute_poweroff() {
-        const int result = std::system("systemctl poweroff");
-        if (result == 0) return true;
+        const int result = std::system("sudo -n /usr/bin/systemctl poweroff");
+        if (result != -1 && WIFEXITED(result) && WEXITSTATUS(result) == 0) return true;
 
-        std::cerr << "[APAGADO] No se pudo ejecutar systemctl poweroff (código "
-                  << result << ")" << std::endl;
+        if (result == -1) {
+            std::cerr << "[APAGADO] No se pudo iniciar sudo" << std::endl;
+        } else if (WIFEXITED(result)) {
+            std::cerr << "[APAGADO] sudo/systemctl terminó con código "
+                      << WEXITSTATUS(result)
+                      << "; comprueba la regla NOPASSWD para este usuario" << std::endl;
+        } else {
+            std::cerr << "[APAGADO] sudo/systemctl terminó de forma inesperada"
+                      << std::endl;
+        }
         shutdown_requested_.store(false);
         return false;
     }
